@@ -28,13 +28,41 @@ def _find_following_line_with(lines: Any, start_idx: int, must_contain: Any, win
     return None
 
 
+def _find_following_line_index(
+    lines: list[str],
+    start_idx: int,
+    must_contain: tuple[str, ...],
+    window: int = 8,
+) -> int | None:
+    end_idx = min(len(lines), start_idx + window)
+    for i in range(start_idx, end_idx):
+        candidate = lines[i]
+        if all(token in candidate for token in must_contain):
+            return i
+    return None
+
+
+def _extract_notice_title(text: str) -> str | None:
+    quoted = re.search(r"[「『]([^」』]+)[」』]", text)
+    title = quoted.group(1) if quoted else text
+    title = re.sub(
+        r"\s*(?:Time-Limited Re-Release|活動限時重映|期間限定再上映).*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = title.strip().strip("[]")
+    return title or None
+
+
 def analyzeContent(resource: str, content: Any):
     activity = {}
 
     if resource == "cn":
         combat_complete_flag = False
-        re_release_find_flag = False
-        re_release_compelete_flag = False
+        re_release_title: str | None = None
+        re_release_started = False
+        re_release_complete_flag = False
 
         if "全新主线篇章" in content:
             activity["combat"] = {}
@@ -61,25 +89,37 @@ def analyzeContent(resource: str, content: Any):
                 raw = line
 
             text = re.sub(r"\r|<b>|</b>", "", raw)
-            if re_release_find_flag and not re_release_compelete_flag:
-                if "活动关卡开放时间" in text:
-                    re_release_compelete_flag = True
-                    activity["re-release"] = {}
-                    re_release_duration = process_combat_duration_cn(text)
-                    (
-                        activity["re-release"]["start_time"],
-                        activity["re-release"]["end_time"],
-                    ) = convert_to_timestamps(re_release_duration)
+            if "限时重映" in text:
+                re_release_started = True
+                if not re_release_complete_flag:
+                    match = re.search(r"[「『]([^」』]+)[」』]\s*(?:活动)?限时重映", text)
+                    re_release_title = match.group(1).strip() if match else None
+                if "活动关卡开放时间" not in text:
                     continue
+
+            if re_release_started and not re_release_complete_flag and "活动关卡开放时间" in text:
+                if not re_release_title:
+                    raise ValueError("复刻关卡有档期但缺少活动标题")
+                re_release_duration = process_combat_duration_cn(text)
+                try:
+                    start_time, end_time = convert_to_timestamps(re_release_duration)
+                except ValueError:
+                    continue
+                activity["re-release"] = {
+                    "name": re_release_title,
+                    "alias": re_release_title,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                }
+                re_release_complete_flag = True
+                continue
+
             if not combat_complete_flag and ("【故事模式】" in text or "【活动时间】" in text):
                 combat_complete_flag = True
                 combat_duration = process_combat_duration_cn(text)
                 activity["combat"]["start_time"], activity["combat"]["end_time"] = convert_to_timestamps(
                     combat_duration
                 )
-                continue
-            if "限时重映" in text:
-                re_release_find_flag = True
                 continue
         return activity
     elif resource == "en":
@@ -106,6 +146,48 @@ def analyzeContent(resource: str, content: Any):
         return _analyze_tw_lines(_extract_html_text_lines(content), base_year, base_month)
 
     return activity
+
+
+def _find_en_date_range(
+    lines: list[str],
+    start_idx: int,
+    window: int = 3,
+) -> tuple[int, int] | None:
+    for text in lines[start_idx : min(len(lines), start_idx + window)]:
+        if text.startswith("[") and "[Event Stages]" not in text:
+            break
+        try:
+            return convert_to_timestamps(process_combat_duration_en(text))
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_en_re_release(lines: list[str]) -> dict[str, Any] | None:
+    for i, text in enumerate(lines):
+        if "time-limited re-release" not in text.casefold():
+            continue
+
+        title = _extract_notice_title(text)
+        if title is None and i > 0:
+            title = _extract_notice_title(lines[i - 1])
+        if title is None:
+            continue
+
+        stage_idx = _find_following_line_index(lines, i + 1, ("[Event Stages]",), window=4)
+        if stage_idx is None or any("time-limited re-release" in line.casefold() for line in lines[i + 1 : stage_idx]):
+            continue
+
+        parsed = _find_en_date_range(lines, stage_idx)
+        if parsed is None:
+            continue
+
+        return {
+            "notice_title": title,
+            "start_time": parsed[0],
+            "end_time": parsed[1],
+        }
+    return None
 
 
 def _analyze_en_lines(lines: list[str]) -> dict[str, Any]:
@@ -176,24 +258,6 @@ def _analyze_en_lines(lines: list[str]) -> dict[str, Any]:
             except ValueError:
                 continue
 
-        if "[Event Stages]" in text:
-            activity["re-release"] = {}
-            duration_text = text
-            if "UTC" not in duration_text:
-                duration_text = _find_following_line_with(lines, i + 1, ["UTC"], 4)
-            if not duration_text:
-                continue
-
-            re_release_duration = process_combat_duration_en(duration_text)
-            try:
-                (
-                    activity["re-release"]["start_time"],
-                    activity["re-release"]["end_time"],
-                ) = convert_to_timestamps(re_release_duration)
-            except ValueError:
-                continue
-            continue
-
     # 主线版本：作战窗口应取公告 "Main Event" 段落的 [Duration]，
     # 而不是公告开头登录福利的版本时长（否则会把商店/版本尾巴多算进来）。
     if activity.get("combat", {}).get("event_type") == "MainStory":
@@ -224,7 +288,57 @@ def _analyze_en_lines(lines: list[str]) -> dict[str, Any]:
                 except ValueError:
                     continue
 
+    re_release = _parse_en_re_release(lines)
+    if re_release is not None:
+        activity["re-release"] = re_release
+    elif any("time-limited re-release" in line.casefold() for line in lines) and any(
+        "[Event Stages]" in line for line in lines
+    ):
+        raise ValueError("无法配对英文复刻标题与关卡档期")
+
     return activity
+
+
+def _parse_tw_re_release(
+    lines: list[str],
+    base_year: int,
+    base_month: int | None,
+) -> dict[str, Any] | None:
+    for i, text in enumerate(lines):
+        if "限時重映" not in text or "活動" not in text:
+            continue
+
+        title = _extract_notice_title(text)
+        if title is None and i > 0:
+            title = _extract_notice_title(lines[i - 1])
+        if title is None:
+            continue
+
+        end_idx = min(len(lines), i + 5)
+        for j in range(i, end_idx):
+            if j > i and "限時重映" in lines[j] and "活動" in lines[j]:
+                break
+            if "活動關卡開放時間" not in lines[j]:
+                continue
+
+            duration_text = extract_tw_duration_segment(lines[j])
+            if duration_text is None and j + 1 < end_idx:
+                duration_text = extract_tw_duration_segment(lines[j + 1])
+            if duration_text is None:
+                break
+
+            try:
+                formatted = process_combat_duration_tw(duration_text, base_year, base_month)
+                start_time, end_time = convert_to_timestamps(formatted)
+            except ValueError:
+                break
+
+            return {
+                "notice_title": title,
+                "start_time": start_time,
+                "end_time": end_time,
+            }
+    return None
 
 
 def _analyze_tw_lines(lines: list[str], base_year: int, base_month: int | None) -> dict[str, Any]:
@@ -251,8 +365,7 @@ def _analyze_tw_lines(lines: list[str], base_year: int, base_month: int | None) 
             continue
 
         if "限時重映" in text and "活動" in text:
-            activity.setdefault("re-release", {})
-            current_section = "re-release"
+            current_section = None
             continue
 
         if current_section:
@@ -266,10 +379,14 @@ def _analyze_tw_lines(lines: list[str], base_year: int, base_month: int | None) 
                     ) = convert_to_timestamps(formatted)
                     if current_section == "combat":
                         current_section = None
-                    elif current_section == "re-release":
-                        current_section = None
                 except ValueError:
                     continue
+
+    re_release = _parse_tw_re_release(lines, base_year, base_month)
+    if re_release is not None:
+        activity["re-release"] = re_release
+    elif any("限時重映" in line for line in lines) and any("活動關卡開放時間" in line for line in lines):
+        raise ValueError("无法配对港澳台服复刻标题与关卡档期")
 
     return activity
 
@@ -285,6 +402,40 @@ def _find_jp_date_range(lines: list[str], start_idx: int, window: int = 10) -> t
             return convert_to_timestamps(process_combat_duration_jp(lines[i]))
         except ValueError:
             continue
+    return None
+
+
+def _parse_jp_re_release(lines: list[str]) -> dict[str, Any] | None:
+    for i, text in enumerate(lines):
+        if "期間限定再上映" not in text:
+            continue
+
+        title = _extract_notice_title(text)
+        if title is None and i > 0:
+            title = _extract_notice_title(lines[i - 1])
+        if title is None:
+            continue
+
+        marker_idx = None
+        for j in range(i + 1, min(len(lines), i + 9)):
+            candidate = lines[j]
+            if "期間限定再上映" in candidate:
+                break
+            if ("イベントステージ" in candidate and "開放期間" in candidate) or "ステージ開放期間" in candidate:
+                marker_idx = j
+                break
+        if marker_idx is None:
+            continue
+
+        parsed = _find_jp_date_range(lines, marker_idx, window=2)
+        if parsed is None:
+            continue
+
+        return {
+            "notice_title": title,
+            "start_time": parsed[0],
+            "end_time": parsed[1],
+        }
     return None
 
 
@@ -337,17 +488,6 @@ def _analyze_jp_lines(lines: list[str]) -> dict[str, Any]:
                     activity["combat"]["end_time"],
                 ) = parsed
 
-        # re-release
-        if "【イベントステージ】開放期間：" in text or "ステージ開放期間" in text:
-            activity["re-release"] = {}
-            parsed = _find_jp_date_range(lines, i, window=3)
-            if parsed is not None:
-                (
-                    activity["re-release"]["start_time"],
-                    activity["re-release"]["end_time"],
-                ) = parsed
-            continue
-
     # 主线版本：作战窗口应取 "イベント本編" 段落的期间，
     # 而不是公告开头登录福利的イベント期間（否则会把商店/版本尾巴多算进来）。
     if activity.get("combat", {}).get("event_type") == "MainStory":
@@ -370,6 +510,14 @@ def _analyze_jp_lines(lines: list[str]) -> dict[str, Any]:
                 break
             except ValueError:
                 continue
+
+    re_release = _parse_jp_re_release(lines)
+    if re_release is not None:
+        activity["re-release"] = re_release
+    elif any("期間限定再上映" in line for line in lines) and any(
+        "イベントステージ開放期間" in line or "【イベントステージ】開放期間" in line for line in lines
+    ):
+        raise ValueError("无法配对日服复刻标题与关卡档期")
 
     return activity
 

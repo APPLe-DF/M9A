@@ -1,75 +1,47 @@
 import json
-import os
+from pathlib import Path
 from typing import Any
 
-from analyzeContent import analyzeContent
-from getContent import getContent
+if __package__:
+    from .analyzeContent import analyzeContent
+    from .rerun import RerunNameError, backfill_re_release_names
+else:
+    from analyzeContent import analyzeContent
+    from rerun import RerunNameError, backfill_re_release_names
 
 
-def save_activity_data(resource: Any, data: Any):
-    """
-    将活动数据保存到对应语言的JSON文件中
-
-    Args:
-        resource: 语言资源标识 ('cn', 'en', 'jp', 'tw')
-        data: 要保存的数据，格式为 {version_id: {version_info}}
-
-    Returns:
-        bool: 是否成功保存
-    """
-
-    # 构建文件路径
-    file_path = f"data/activity/{resource}.json"
-
-    # 提取当前要保存的版本号 (只取第一个，假设每次只处理一个版本)
-    version_id = next(iter(data.keys()), None)
-    if not version_id:
-        print("Error: No version ID found in data")
-        return False
-
-    print(f"Processing {resource} data for version: {version_id}")
-
-    # 检查文件是否存在
-    if os.path.exists(file_path):
-        try:
-            # 读取现有文件
-            with open(file_path, encoding="utf-8") as f:
-                try:
-                    existing_data = json.load(f)
-                    print(f"Successfully loaded existing data from {file_path}")
-                except json.JSONDecodeError:
-                    print(f"Warning: {file_path} exists but contains invalid JSON, treating as empty")
-                    existing_data = {}
-
-            # 检查版本号是否已存在
-            if version_id in existing_data:
-                print(f"Version {version_id} already exists in {file_path}, skipping")
-                return False
-
-            # 合并数据
-            merged_data = {**existing_data, **data}
-            print("Merging new version data with existing data")
-
-        except Exception as e:
-            print(f"Error reading {file_path}: {e}")
+def save_activity_data(resource: str, data: dict[str, Any]) -> bool:
+    """新增版本，或仅修复相同复刻档期缺失的名称。"""
+    path = Path(f"data/activity/{resource}.json")
+    history = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    version, item = next(iter(data.items()))
+    incoming = item["activity"].get("re-release")
+    if version in history:
+        block = history[version]["activity"].get("re-release")
+        if (
+            not incoming
+            or block is None
+            or any(isinstance(block.get(field), str) and block[field].strip() for field in ("name", "alias"))
+        ):
             return False
+        if any(incoming.get(key) is None or block.get(key) != incoming[key] for key in ("start_time", "end_time")):
+            raise RerunNameError(f"{version} 复刻档期不一致，拒绝回填")
+        if resource == "cn":
+            block.update({key: incoming[key] for key in ("name", "alias") if key in incoming})
     else:
-        print(f"{file_path} does not exist, creating new file")
-        merged_data = data
+        history[version] = item
 
-    # 写入数据
-    try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(merged_data, f, ensure_ascii=False, indent=4)
-            f.write("\n")
-        print(f"Successfully saved data to {file_path}")
-        return True
-    except Exception as e:
-        print(f"Error writing to {file_path}: {e}")
-        return False
+    if incoming is not None:
+        source = history if resource == "cn" else json.loads(Path("data/activity/cn.json").read_text(encoding="utf-8"))
+        backfill_re_release_names(history, source, {version: incoming.get("notice_title")})
+
+    path.write_text(json.dumps(history, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+    return True
 
 
 if __name__ == "__main__":
+    from getContent import getContent
+
     updated_resources = []
     skipped_resources = []
     failed_resources = []
@@ -77,13 +49,8 @@ if __name__ == "__main__":
     for resource in ["cn", "en", "jp", "tw"]:
         try:
             success, result = getContent(resource)
-            if not success:
+            if not success or result is None:
                 print(f"[{resource}] Failed to fetch matching activity notice")
-                failed_resources.append(resource)
-                continue
-
-            if result is None:
-                print(f"[{resource}] Fetch reported success but returned empty result")
                 failed_resources.append(resource)
                 continue
 
@@ -112,8 +79,10 @@ if __name__ == "__main__":
                 updated_resources.append(resource)
             else:
                 skipped_resources.append(resource)
-        except Exception as e:
-            print(f"[{resource}] Unexpected error: {e}")
+        except RerunNameError as error:
+            raise SystemExit(f"[{resource}] {error}") from error
+        except Exception as error:
+            print(f"[{resource}] Unexpected error: {error}")
             failed_resources.append(resource)
 
     print(

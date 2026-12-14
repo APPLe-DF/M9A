@@ -26,10 +26,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f tools/activity_data/requirements.txt ]; then pip install -r tools/activity_data/requirements.txt; fi
+          python -m pip install pytest
 
       - name: Run Activity Update Script
         run: |
           python tools/activity_data/main.py
+
+      - name: Validate rerun data before publishing
+        run: python -m pytest -q tests/test_activity_rerun.py tests/test_rerun_notices.py
 
       - name: Commit and Push Changes
         id: commit
